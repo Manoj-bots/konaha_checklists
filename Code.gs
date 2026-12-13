@@ -524,12 +524,14 @@ function snapshotDailyFromSheets() {
     const isDone = value =>
       value === true || String(value).toLowerCase() === 'true';
 
-    const tasks = [];
+    // Match getState(): normalize dates and select latest task versions.
+    const latest = new Map();
 
-    rows.forEach(row => {
-      const scope = String(row[0]);
-      const key = String(row[1]);
-      const category = String(row[2]);
+    rows.forEach((row, index) => {
+      const scope = String(row[0]).trim();
+      const key = normalizeScopeKey(row[1]);
+      const category = String(row[2]).trim();
+      const id = String(row[3]).trim();
 
       const belongsToDate =
         scope === 'date' &&
@@ -541,34 +543,66 @@ function snapshotDailyFromSheets() {
         key === weekKey &&
         category === 'Weekly';
 
-      if (belongsToDate || belongsToWeek) {
-        tasks.push({
-          category,
-          text: String(row[4]),
-          done: isDone(row[5])
+      if ((!belongsToDate && !belongsToWeek) || !id) return;
+
+      const taskKey = [scope, key, category, id].join('|');
+
+      const updatedAt = row[6] instanceof Date
+        ? row[6].getTime()
+        : (Date.parse(row[6]) || 0);
+
+      const previous = latest.get(taskKey);
+
+      // Prefer latest timestamp; on ties, prefer later sheet row.
+      if (!previous || updatedAt >= previous.updatedAt) {
+        latest.set(taskKey, {
+          row: row,
+          updatedAt: updatedAt,
+          index: index
         });
       }
     });
 
+    const tasks = Array.from(latest.values()).map(item => ({
+      category: String(item.row[2]).trim(),
+      text: String(item.row[4]),
+      done: isDone(item.row[5])
+    }));
+
+    // Never overwrite a valid report with an empty snapshot.
+    if (tasks.length === 0) {
+      throw new Error(
+        'No matching tasks found for ' + dateKey +
+        '. Existing reports have been preserved.'
+      );
+    }
+
+    // Read today's notes.
     let notes = '';
+
     if (meta && meta.getLastRow() >= 2) {
       const values = meta.getRange(
         2, 1, meta.getLastRow() - 1, 2
-      ).getDisplayValues();
+      ).getValues();
 
       for (let i = values.length - 1; i >= 0; i--) {
-        if (values[i][0] === dateKey) {
-          notes = values[i][1] || '';
+        if (normalizeScopeKey(values[i][0]) === dateKey) {
+          notes = String(values[i][1] || '');
           break;
         }
       }
     }
 
+    // Calculate category-wise progress.
     const calculate = category => {
-      const selected = tasks.filter(t => t.category === category);
-      const done = selected.filter(t => t.done).length;
+      const selected = tasks.filter(
+        task => task.category === category
+      );
+
+      const done = selected.filter(task => task.done).length;
+
       return {
-        done,
+        done: done,
         total: selected.length,
         pct: selected.length
           ? Math.round(done / selected.length * 100)
@@ -585,24 +619,42 @@ function snapshotDailyFromSheets() {
 
     const report = {
       date: dateKey,
-      day: new Date(dateKey + 'T12:00:00')
-        .toLocaleDateString('en-US', { weekday: 'long' }),
+      day: Utilities.formatDate(
+        new Date(dateKey + 'T12:00:00'),
+        Session.getScriptTimeZone(),
+        'EEEE'
+      ),
       dailyPct: daily.pct,
       todayPct: today.pct,
       weeklyPct: weekly.pct,
       overallPct: total
         ? Math.round(completed / total * 100)
         : 0,
-      completed,
+      completed: completed,
       missed: total - completed,
-      notes,
-      tasks
+      notes: notes,
+      tasks: tasks
     };
 
+    // Use existing reporting functions.
     saveDailySummary(report);
     saveTaskLog(report);
 
-    Logger.log('Snapshot saved for ' + dateKey);
+    SpreadsheetApp.flush();
+
+    Logger.log(JSON.stringify({
+      status: 'SUCCESS',
+      date: dateKey,
+      tasksRead: tasks.length,
+      dailyCompleted: daily.done,
+      todayCompleted: today.done,
+      weeklyCompleted: weekly.done,
+      totalCompleted: completed,
+      totalTasks: total,
+      taskLogRows: tasks.length,
+      overallPercentage: report.overallPct
+    }));
+
   } finally {
     lock.releaseLock();
   }
